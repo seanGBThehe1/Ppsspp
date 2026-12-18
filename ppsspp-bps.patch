@@ -1,0 +1,715 @@
+diff --git a/Core/CMakeLists.txt b/Core/CMakeLists.txt
+index 55e2b70..baf5a6c 100644
+--- a/Core/CMakeLists.txt
++++ b/Core/CMakeLists.txt
+@@ -697,6 +697,8 @@ add_library(Core STATIC
+ 	Util/StorageTest.h
+ 	Util/GameDB.cpp
+ 	Util/GameDB.h
++	Util/BPSPatch.cpp
++	Util/BPSPatch.h
+ 	Util/PathUtil.cpp
+ 	Util/PathUtil.h
+ 	Util/PortManager.cpp
+diff --git a/Core/Util/BPSPatch.cpp b/Core/Util/BPSPatch.cpp
+new file mode 100644
+index 0000000..d486bb1
+--- /dev/null
++++ b/Core/Util/BPSPatch.cpp
+@@ -0,0 +1,400 @@
++// Copyright (c) 2012- PPSSPP Project.
++
++// This program is free software: you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation, version 2.0 or later versions.
++
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU General Public License 2.0 for more details.
++
++// A copy of the GPL 2.0 should have been included with the program.
++// If not, see http://www.gnu.org/licenses/
++
++// Official git repository and contact information can be found at
++// https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
++
++#include <algorithm>
++#include <cstring>
++#include <vector>
++
++#ifdef BPS_STANDALONE
++// For the unit test that builds this file on its own.
++#include <cstdio>
++#include <cstdint>
++static inline int Seek64(FILE *f, int64_t off, int whence) { return fseeko(f, off, whence); }
++#else
++#include "Common/File/FileUtil.h"
++static inline int Seek64(FILE *f, int64_t off, int whence) { return File::Fseek(f, off, whence); }
++#endif
++
++#include "Core/Util/BPSPatch.h"
++
++namespace BPSPatch {
++
++namespace {
++
++struct CrcTable {
++	uint32_t t[256];
++	CrcTable() {
++		for (uint32_t i = 0; i < 256; i++) {
++			uint32_t c = i;
++			for (int k = 0; k < 8; k++) {
++				c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
++			}
++			t[i] = c;
++		}
++	}
++};
++
++const CrcTable &Table() {
++	static const CrcTable table;
++	return table;
++}
++
++constexpr size_t CHUNK = 1 << 20;
++
++bool ReadAt(FILE *f, uint64_t pos, uint8_t *buf, size_t len) {
++	if (Seek64(f, (int64_t)pos, SEEK_SET) != 0) {
++		return false;
++	}
++	return fread(buf, 1, len, f) == len;
++}
++
++// Reads the patch front to back, through a buffer of its own.
++class PatchReader {
++public:
++	PatchReader(FILE *f, uint64_t end) : f_(f), end_(end) {
++		buf_.resize(CHUNK);
++	}
++
++	bool Seek(uint64_t pos) {
++		if (Seek64(f_, (int64_t)pos, SEEK_SET) != 0) {
++			return false;
++		}
++		pos_ = pos;
++		have_ = at_ = 0;
++		return true;
++	}
++
++	uint64_t Pos() const { return pos_; }
++
++	bool Byte(uint8_t *b) {
++		if (!Read(b, 1)) {
++			return false;
++		}
++		return true;
++	}
++
++	bool Read(uint8_t *dst, size_t len) {
++		if (pos_ + len > end_) {
++			return false;
++		}
++		while (len > 0) {
++			if (at_ == have_) {
++				const size_t want = (size_t)std::min<uint64_t>(buf_.size(), end_ - pos_);
++				have_ = fread(buf_.data(), 1, want, f_);
++				at_ = 0;
++				if (have_ == 0) {
++					return false;
++				}
++			}
++			const size_t n = std::min(len, have_ - at_);
++			if (dst) {
++				memcpy(dst, buf_.data() + at_, n);
++			}
++			at_ += n;
++			pos_ += n;
++			dst = dst ? dst + n : nullptr;
++			len -= n;
++		}
++		return true;
++	}
++
++	// BPS's variable length number.
++	bool Number(uint64_t *out) {
++		uint64_t data = 0, shift = 1;
++		for (int i = 0; i < 10; i++) {
++			uint8_t x;
++			if (!Byte(&x)) {
++				return false;
++			}
++			data += (uint64_t)(x & 0x7F) * shift;
++			if (x & 0x80) {
++				*out = data;
++				return true;
++			}
++			shift <<= 7;
++			data += shift;
++		}
++		return false;
++	}
++
++private:
++	FILE *f_;
++	uint64_t end_;
++	uint64_t pos_ = 0;
++	std::vector<uint8_t> buf_;
++	size_t have_ = 0;
++	size_t at_ = 0;
++};
++
++uint32_t ReadLE32(const uint8_t *p) {
++	return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++}  // namespace
++
++uint32_t Crc32Update(uint32_t crc, const uint8_t *data, size_t len) {
++	const uint32_t *t = Table().t;
++	for (size_t i = 0; i < len; i++) {
++		crc = t[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
++	}
++	return crc;
++}
++
++bool ReadHeader(FILE *patch, uint64_t patchSize, uint64_t *sourceSize, uint64_t *targetSize, uint32_t *sourceCrc, uint32_t *targetCrc) {
++	if (patchSize < 19) {
++		return false;
++	}
++	uint8_t foot[12];
++	if (!ReadAt(patch, patchSize - 12, foot, 12)) {
++		return false;
++	}
++	PatchReader r(patch, patchSize - 12);
++	if (!r.Seek(0)) {
++		return false;
++	}
++	uint8_t magic[4];
++	if (!r.Read(magic, 4) || memcmp(magic, "BPS1", 4) != 0) {
++		return false;
++	}
++	uint64_t s, t;
++	if (!r.Number(&s) || !r.Number(&t)) {
++		return false;
++	}
++	*sourceSize = s;
++	*targetSize = t;
++	*sourceCrc = ReadLE32(foot);
++	*targetCrc = ReadLE32(foot + 4);
++	return true;
++}
++
++Result Apply(FILE *source, uint64_t sourceSize, FILE *patch, uint64_t patchSize, FILE *out, FILE *outRead, const ProgressFn &progress) {
++	Result res;
++	auto fail = [&](const char *msg) {
++		res.success = false;
++		res.error = msg;
++		return res;
++	};
++
++	uint64_t wantSource = 0, wantTarget = 0;
++	if (!ReadHeader(patch, patchSize, &wantSource, &wantTarget, &res.expectedSourceCrc, &res.expectedTargetCrc)) {
++		return fail("Not a BPS patch");
++	}
++	res.sourceSize = wantSource;
++	res.targetSize = wantTarget;
++	if (wantSource != sourceSize) {
++		return fail("Source size does not match this patch (it is for another version of the image)");
++	}
++
++	std::vector<uint8_t> buf(CHUNK);
++
++	// The patch checks itself: the last four bytes are the CRC of everything before them.
++	{
++		uint8_t foot[4];
++		if (!ReadAt(patch, patchSize - 4, foot, 4)) {
++			return fail("Could not read the patch");
++		}
++		uint32_t crc = 0xFFFFFFFF;
++		if (Seek64(patch, 0, SEEK_SET) != 0) {
++			return fail("Could not read the patch");
++		}
++		uint64_t left = patchSize - 4;
++		while (left > 0) {
++			const size_t n = (size_t)std::min<uint64_t>(left, buf.size());
++			if (fread(buf.data(), 1, n, patch) != n) {
++				return fail("Could not read the patch");
++			}
++			crc = Crc32Update(crc, buf.data(), n);
++			left -= n;
++			if (progress && !progress(0.0f)) {
++				res.cancelled = true;
++				return fail("Cancelled");
++			}
++		}
++		if ((crc ^ 0xFFFFFFFF) != ReadLE32(foot)) {
++			return fail("The patch file is damaged (its own CRC is wrong)");
++		}
++	}
++
++	const uint64_t patchEnd = patchSize - 12;
++	PatchReader pr(patch, patchEnd);
++	pr.Seek(4);
++	uint64_t a, b, metaSize;
++	pr.Number(&a);
++	pr.Number(&b);
++	if (!pr.Number(&metaSize) || !pr.Read(nullptr, (size_t)metaSize)) {
++		return fail("The patch header is damaged");
++	}
++
++	uint64_t outPos = 0;
++	uint64_t flushed = 0;
++	uint32_t crc = 0xFFFFFFFF;
++	uint64_t srcPos = (uint64_t)-1;  // Where the source handle sits, to skip needless seeks.
++	int64_t sourceRel = 0, targetRel = 0;
++	int ticks = 0;
++
++	auto emit = [&](const uint8_t *data, size_t n) {
++		if (fwrite(data, 1, n, out) != n) {
++			return false;
++		}
++		crc = Crc32Update(crc, data, n);
++		outPos += n;
++		return true;
++	};
++	auto pulse = [&]() {
++		if (progress && (++ticks & 15) == 0) {
++			return progress((float)((double)outPos / (double)std::max<uint64_t>(wantTarget, 1)));
++		}
++		return true;
++	};
++	auto copySource = [&](uint64_t from, uint64_t len) {
++		if (from + len > sourceSize) {
++			return false;
++		}
++		if (srcPos != from) {
++			if (Seek64(source, (int64_t)from, SEEK_SET) != 0) {
++				return false;
++			}
++		}
++		while (len > 0) {
++			const size_t n = (size_t)std::min<uint64_t>(len, buf.size());
++			if (fread(buf.data(), 1, n, source) != n || !emit(buf.data(), n)) {
++				srcPos = (uint64_t)-1;
++				return false;
++			}
++			from += n;
++			len -= n;
++		}
++		srcPos = from;
++		return true;
++	};
++
++	while (pr.Pos() < patchEnd) {
++		uint64_t v;
++		if (!pr.Number(&v)) {
++			return fail("The patch is damaged");
++		}
++		const unsigned cmd = (unsigned)(v & 3);
++		uint64_t len = (v >> 2) + 1;
++		if (outPos + len > wantTarget) {
++			return fail("The patch writes more than its target size");
++		}
++
++		if (cmd == 0) {  // SourceRead: same position in the source.
++			if (!copySource(outPos, len)) {
++				return fail("Could not read the source image");
++			}
++		} else if (cmd == 1) {  // TargetRead: bytes carried in the patch.
++			while (len > 0) {
++				const size_t n = (size_t)std::min<uint64_t>(len, buf.size());
++				if (!pr.Read(buf.data(), n)) {
++					return fail("The patch is damaged");
++				}
++				if (!emit(buf.data(), n)) {
++					return fail("Could not write the output (storage full?)");
++				}
++				len -= n;
++			}
++		} else if (cmd == 2) {  // SourceCopy
++			uint64_t d;
++			if (!pr.Number(&d)) {
++				return fail("The patch is damaged");
++			}
++			sourceRel += (d & 1) ? -(int64_t)(d >> 1) : (int64_t)(d >> 1);
++			if (sourceRel < 0 || !copySource((uint64_t)sourceRel, len)) {
++				return fail("The patch reads outside the source image");
++			}
++			sourceRel += (int64_t)len;
++		} else {  // TargetCopy: from what's already been written, maybe overlapping itself.
++			uint64_t d;
++			if (!pr.Number(&d)) {
++				return fail("The patch is damaged");
++			}
++			targetRel += (d & 1) ? -(int64_t)(d >> 1) : (int64_t)(d >> 1);
++			if (targetRel < 0 || (uint64_t)targetRel >= outPos) {
++				return fail("The patch copies from outside the output");
++			}
++			uint64_t from = (uint64_t)targetRel;
++			const uint64_t period = outPos - from;
++			targetRel += (int64_t)len;
++
++			if (from + len > outPos && period <= CHUNK) {
++				// A run that repeats its own start: read the seed once, then repeat it.
++				if (flushed < outPos) {
++					fflush(out);
++					flushed = outPos;
++				}
++				std::vector<uint8_t> seed((size_t)period);
++				if (!ReadAt(outRead, from, seed.data(), seed.size())) {
++					return fail("Could not read back the output");
++				}
++				size_t k = 0;
++				while (len > 0) {
++					const size_t n = (size_t)std::min<uint64_t>(len, buf.size());
++					for (size_t i = 0; i < n; i++) {
++						buf[i] = seed[k];
++						if (++k == seed.size()) {
++							k = 0;
++						}
++					}
++					if (!emit(buf.data(), n)) {
++						return fail("Could not write the output (storage full?)");
++					}
++					len -= n;
++				}
++			} else {
++				while (len > 0) {
++					// Only what exists right now, so an overlap is picked up on the next round.
++					const size_t n = (size_t)std::min<uint64_t>(std::min<uint64_t>(len, outPos - from), buf.size());
++					if (flushed < from + n) {
++						fflush(out);
++						flushed = outPos;
++					}
++					if (!ReadAt(outRead, from, buf.data(), n)) {
++						return fail("Could not read back the output");
++					}
++					if (!emit(buf.data(), n)) {
++						return fail("Could not write the output (storage full?)");
++					}
++					from += n;
++					len -= n;
++				}
++			}
++		}
++
++		if (!pulse()) {
++			res.cancelled = true;
++			return fail("Cancelled");
++		}
++	}
++
++	if (outPos != wantTarget) {
++		return fail("The result is not the size the patch promised");
++	}
++	if (fflush(out) != 0) {
++		return fail("Could not write the output (storage full?)");
++	}
++
++	res.targetCrc = crc ^ 0xFFFFFFFF;
++	res.targetCrcMatches = res.targetCrc == res.expectedTargetCrc;
++	res.success = true;
++	if (progress) {
++		progress(1.0f);
++	}
++	return res;
++}
++
++}  // namespace BPSPatch
+diff --git a/Core/Util/BPSPatch.h b/Core/Util/BPSPatch.h
+new file mode 100644
+index 0000000..344d5fa
+--- /dev/null
++++ b/Core/Util/BPSPatch.h
+@@ -0,0 +1,61 @@
++// Copyright (c) 2012- PPSSPP Project.
++
++// This program is free software: you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation, version 2.0 or later versions.
++
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU General Public License 2.0 for more details.
++
++// A copy of the GPL 2.0 should have been included with the program.
++// If not, see http://www.gnu.org/licenses/
++
++// Official git repository and contact information can be found at
++// https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
++
++#pragma once
++
++#include <cstdint>
++#include <cstdio>
++#include <functional>
++#include <string>
++
++// Applies a BPS patch (byuu's format) to a disc image, streaming: the source, the patch and
++// the output are never held in memory, so multi-hundred-megabyte images work on small devices.
++namespace BPSPatch {
++
++struct Result {
++	bool success = false;
++	bool cancelled = false;
++	std::string error;
++
++	uint64_t sourceSize = 0;  // What the patch expects.
++	uint64_t targetSize = 0;  // What the patch produces.
++	uint32_t expectedSourceCrc = 0;  // From the patch footer. Not enforced: see below.
++	uint32_t expectedTargetCrc = 0;
++	uint32_t targetCrc = 0;          // Of what was actually written.
++	// The patch's own idea of the result. A patch whose source CRC was edited to fit another
++	// dump of the game will usually not match here, which is only worth a warning.
++	bool targetCrcMatches = false;
++};
++
++// Return false to cancel.
++using ProgressFn = std::function<bool(float)>;
++
++// Reads just the header: the size of the image the patch wants. False if it isn't a BPS.
++bool ReadHeader(FILE *patch, uint64_t patchSize, uint64_t *sourceSize, uint64_t *targetSize, uint32_t *sourceCrc, uint32_t *targetCrc);
++
++// source: the original image, opened for reading, sourceSize bytes long.
++// patch: the BPS file, opened for reading, patchSize bytes long.
++// out: the result, opened for writing from the start (it is only ever appended to).
++// outRead: a second handle on the same output, opened for reading. Needed because patches can
++//   copy from what was written earlier, and a content URI can't be opened for both.
++// The CRC of the source image is not checked, only its size. Sizes decide whether a patch fits
++// a dump, and the user may well be patching a deliberately re-CRC'd image.
++Result Apply(FILE *source, uint64_t sourceSize, FILE *patch, uint64_t patchSize, FILE *out, FILE *outRead, const ProgressFn &progress);
++
++uint32_t Crc32Update(uint32_t crc, const uint8_t *data, size_t len);  // Start from 0xFFFFFFFF, finish with ^ 0xFFFFFFFF.
++
++}  // namespace BPSPatch
+diff --git a/UI/GamePacker.cpp b/UI/GamePacker.cpp
+index 1b270b3..556ef39 100644
+--- a/UI/GamePacker.cpp
++++ b/UI/GamePacker.cpp
+@@ -33,6 +33,7 @@
+ 
+ #include "Core/Config.h"
+ #include "Core/System.h"
++#include "Core/Util/BPSPatch.h"
+ #include "Core/Util/RecentFiles.h"
+ 
+ #include "UI/BackgroundAudio.h"
+@@ -49,6 +50,9 @@ struct Job {
+ 	Path writeOutput;  // What gets written: finalOutput, or a temporary name when that's the original's.
+ 	bool replace = false;  // Delete the original when done.
+ 	bool toISO = false;
++	bool patch = false;  // Apply a BPS patch instead of converting.
++	Path bps;
++	std::string warning;  // Set before done, for a patch that went through but looks off.
+ 	CSOCompress::Preset preset = CSOCompress::Preset::Best;
+ 
+ 	std::atomic<float> progress{0.0f};
+@@ -67,11 +71,57 @@ std::unique_ptr<Job> g_job;
+ int g_generation = 0;
+ Result g_lastResult;
+ 
++bool RunPatch(Job *job, std::string *error, bool *cancelled) {
++	FILE *src = File::OpenCFile(job->file, "rb");
++	FILE *pat = File::OpenCFile(job->bps, "rb");
++	if (!src || !pat) {
++		if (src) fclose(src);
++		if (pat) fclose(pat);
++		*error = src ? "Could not open the patch" : "Could not open the game";
++		return false;
++	}
++	const uint64_t srcSize = File::GetFileSize(src);
++	const uint64_t patSize = File::GetFileSize(pat);
++	FILE *out = File::OpenCFile(job->writeOutput, "wb");
++	// Patches copy from earlier output, so it's read back through a second handle.
++	FILE *outRead = nullptr;
++	if (out) {
++		fflush(out);
++		outRead = File::OpenCFile(job->writeOutput, "rb");
++	}
++	if (!out || !outRead) {
++		if (out) fclose(out);
++		fclose(src);
++		fclose(pat);
++		*error = "Could not create the output file";
++		return false;
++	}
++	const BPSPatch::Result res = BPSPatch::Apply(src, srcSize, pat, patSize, out, outRead, [job](float p) {
++		job->progress = p;
++		return !job->cancel;
++	});
++	fclose(outRead);
++	fclose(out);
++	fclose(src);
++	fclose(pat);
++	*cancelled = res.cancelled;
++	if (!res.success) {
++		*error = res.error;
++		// Nothing worth keeping.
++		File::Delete(job->writeOutput);
++		return false;
++	}
++	if (!res.targetCrcMatches) {
++		job->warning = "The result's CRC differs from the one the patch lists. Fine if the patch was made for another dump of the game.";
++	}
++	return true;
++}
++
+ void RunJob(Job *job) {
+ 	SetCurrentThreadName("GamePacker");
+ 	// Games in Android's scoped storage are read and written through JNI.
+ 	AndroidJNIThreadContext jniContext;
+-	INFO_LOG(Log::Loader, "GamePacker: %s %s -> %s", job->toISO ? "Extracting" : "Compressing", job->file.c_str(), job->writeOutput.c_str());
++	INFO_LOG(Log::Loader, "GamePacker: %s %s -> %s", job->patch ? "Patching" : (job->toISO ? "Extracting" : "Compressing"), job->file.c_str(), job->writeOutput.c_str());
+ 
+ 	auto progress = [job](float p) {
+ 		job->progress = p;
+@@ -80,7 +130,9 @@ void RunJob(Job *job) {
+ 	std::string error;
+ 	bool cancelled = false;
+ 	bool success;
+-	if (job->toISO) {
++	if (job->patch) {
++		success = RunPatch(job, &error, &cancelled);
++	} else if (job->toISO) {
+ 		success = CSOCompress::Extract(job->file, job->writeOutput, progress, &error, &cancelled);
+ 	} else {
+ 		success = CSOCompress::Compress(job->file, job->writeOutput, job->preset, progress, &error, &cancelled);
+@@ -245,6 +297,37 @@ bool Start(const Path &gamePath, const Option &option, bool keepOriginal) {
+ 	return true;
+ }
+ 
++bool StartPatch(const Path &gamePath, const Path &bpsPath) {
++	auto ga = GetI18NCategory(I18NCat::GAME);
++	if (!CanStart()) {
++		return false;
++	}
++	auto job = std::make_unique<Job>();
++	job->gamePath = gamePath;
++	if (DetectContainer(gamePath, &job->file) != Container::ISO) {
++		return false;
++	}
++	job->patch = true;
++	job->bps = bpsPath;
++	job->replace = false;
++	Path target = job->file.NavigateUp() / (OutputBaseName(gamePath, job->file) + "_patched.iso");
++	if (File::Exists(target)) {
++		const Path taken = target;
++		target = NumberedName(taken);
++		if (target.empty()) {
++			g_OSD.Show(OSDType::MESSAGE_ERROR, std::string(ga->T("PackOutputExists", "Output file already exists")) + ": " + taken.GetFilename(), 5.0f);
++			return false;
++		}
++	}
++	job->finalOutput = target;
++	job->writeOutput = target;
++	Job *raw = job.get();
++	g_job = std::move(job);
++	g_job->startTime = time_now_d();
++	g_job->thread = std::thread(RunJob, raw);
++	return true;
++}
++
+ bool IsBusy() {
+ 	return g_job != nullptr;
+ }
+@@ -267,7 +350,7 @@ bool GetStatus(Status *status) {
+ 	const Job &job = *g_job;
+ 
+ 	status->gamePath = job.gamePath;
+-	status->label = std::string(job.toISO ? ga->T("Extracting") : ga->T("Compressing")) + " " + job.file.GetFilename();
++	status->label = std::string(job.patch ? ga->T("Patching") : (job.toISO ? ga->T("Extracting") : ga->T("Compressing"))) + " " + job.file.GetFilename();
+ 	status->progress = job.done ? 1.0f : job.progress.load();
+ 	status->aborting = job.cancel;
+ 
+@@ -342,9 +425,12 @@ void UpdateOnUIThread() {
+ 		if (result.success) {
+ 			const std::string text = std::string(sy->T("Done")) + ": " + written.GetFilename();
+ 			std::string sizes = NiceSizeFormat(before) + " -> " + NiceSizeFormat(after);
+-			if (before > 0) {
++			if (before > 0 && !job->patch) {
+ 				sizes += StringFromFormat(" (%.2f%%)", 100.0 * (double)after / (double)before);
+ 			}
++			if (!job->warning.empty()) {
++				problem = job->warning;
++			}
+ 			if (!problem.empty()) {
+ 				sizes += "\n" + problem;
+ 			}
+@@ -353,7 +439,7 @@ void UpdateOnUIThread() {
+ 			g_OSD.Show(OSDType::MESSAGE_ERROR, problem, 6.0f);
+ 		}
+ 	} else if (job->cancelled) {
+-		g_OSD.Show(OSDType::MESSAGE_INFO, ga->T("Compression cancelled"), 3.0f);
++		g_OSD.Show(OSDType::MESSAGE_INFO, ga->T(job->patch ? "Patching cancelled" : "Compression cancelled"), 3.0f);
+ 	} else {
+ 		g_OSD.Show(OSDType::MESSAGE_ERROR, std::string(sy->T("Failed")) + ": " + job->file.GetFilename(), job->error, 8.0f);
+ 	}
+diff --git a/UI/GamePacker.h b/UI/GamePacker.h
+index 5a93f68..c800a0f 100644
+--- a/UI/GamePacker.h
++++ b/UI/GamePacker.h
+@@ -57,6 +57,10 @@ bool CanStart();
+ // taken (by the original, when it's kept, or by another file) gets a number added.
+ bool Start(const Path &gamePath, const Option &option, bool keepOriginal);
+ 
++// Applies a BPS patch to the game's ISO, into a new file beside it (the original is never touched).
++// Only for a plain .iso: a CSO or CHD has to be extracted first. Runs in the background like Start().
++bool StartPatch(const Path &gamePath, const Path &bpsPath);
++
+ bool IsBusy();
+ bool IsPacking(const Path &gamePath);
+ void Abort();
+diff --git a/UI/GameScreen.cpp b/UI/GameScreen.cpp
+index 159fdf0..7f37a59 100644
+--- a/UI/GameScreen.cpp
++++ b/UI/GameScreen.cpp
+@@ -813,6 +813,21 @@ void GameScreen::CreateContextMenu(UI::ViewGroup *parent) {
+ 			});
+ 			// Not while the CRC is read, another game is compressed, or a game runs (it could be this one).
+ 			compress->SetEnabled(GamePacker::CanStart() && CRC32string != "...");
++
++			// BPS patches work on the raw disc image, so only for a plain ISO.
++			if (packContainer == GamePacker::Container::ISO) {
++				Choice *patch = gameHandling->Add(new Choice(ga->T("Apply BPS patch"), ImageID("I_FILE_COPY")));
++				patch->OnClick.Add([this](UI::EventParams &) {
++					const Path game = gamePath_;
++					System_BrowseForFile(GetRequesterToken(), "BPS", BrowseFileType::ANY, [game](std::string_view value, int) {
++						if (value.empty()) {
++							return;
++						}
++						GamePacker::StartPatch(game, Path(value));
++					});
++				});
++				patch->SetEnabled(GamePacker::CanStart() && CRC32string != "...");
++			}
+ 		}
+ 	}
+ 
+diff --git a/android/jni/Android.mk b/android/jni/Android.mk
+index 1ea0c19..5f417a2 100644
+--- a/android/jni/Android.mk
++++ b/android/jni/Android.mk
+@@ -895,6 +895,7 @@ EXEC_AND_LIB_FILES := \
+   $(SRC)/Core/Util/AudioFormat.cpp \
+   $(SRC)/Core/Util/MemStick.cpp \
+   $(SRC)/Core/Util/StorageTest.cpp \
++  $(SRC)/Core/Util/BPSPatch.cpp \
+   $(SRC)/Core/Util/PathUtil.cpp \
+   $(SRC)/Core/Util/PortManager.cpp \
+   $(SRC)/Core/Util/GameDB.cpp \
+diff --git a/assets/lang/id_ID.ini b/assets/lang/id_ID.ini
+index c573c46..ed399d6 100644
+--- a/assets/lang/id_ID.ini
++++ b/assets/lang/id_ID.ini
+@@ -724,6 +724,9 @@ Compress game = Kompres game  # AI translated
+ Compressing = Mengompres  # AI translated
+ Compressing... = Mengompres...  # AI translated
+ Compression cancelled = Kompresi dibatalkan  # AI translated
++Apply BPS patch = Pasang patch BPS
++Patching = Memasang patch
++Patching cancelled = Pemasangan patch dibatalkan
+ CRC checksum does not match, bad or modified ISO = Checksum CRC tidak cocok, ISO buruk atau dimodifikasi
+ Create Game Config = Buat konfigurasi game
+ Create Shortcut = Buat jalan pintas
